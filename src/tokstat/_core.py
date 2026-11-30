@@ -102,11 +102,20 @@ def load_pricing():
         out = entry.get("output_cost_per_token")
         if inp is None and out is None:
             continue
+        # Keep the model's max input window too, so the live dashboard can show
+        # how full a session's context is (max_input_tokens, falling back to the
+        # combined max_tokens when a model only lists the latter).
+        ctx_win = entry.get("max_input_tokens") or entry.get("max_tokens")
+        try:
+            ctx_win = int(ctx_win) if ctx_win else 0
+        except (TypeError, ValueError):
+            ctx_win = 0            # catalog placeholder rows carry text here
         PRICING[key.lower()] = {
             "input":       float(inp or 0),
             "output":      float(out or 0),
             "cache_read":  float(entry.get("cache_read_input_token_cost") or 0),
             "cache_write": float(entry.get("cache_creation_input_token_cost") or 0),
+            "context_window": ctx_win,
         }
 
 
@@ -141,7 +150,8 @@ def add_bucket(a, b):
 
 # ─── Pricing helpers ──────────────────────────────────────────────────────
 
-ZERO_PRICE = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+ZERO_PRICE = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
+              "context_window": 0}
 
 
 # Provider identification by model string — used by show_plan to recommend
@@ -436,6 +446,30 @@ def compute_cost(tokens: dict, model: str, ts=None) -> float:
     cost += tokens.get("cache_read", 0) * p["cache_read"]
     cost += tokens.get("cache_write", 0) * p["cache_write"]
     return cost
+
+
+# Common context-window sizes, used as a fallback when LiteLLM has no entry for
+# a model (e.g. a brand-new or renamed one) so the fill gauge still has a scale.
+_CTX_FALLBACKS = [
+    ("claude", 200_000), ("gpt-5", 400_000), ("gpt-4.1", 1_000_000),
+    ("gpt-4o", 128_000), ("gpt", 128_000), ("o1", 200_000), ("o3", 200_000),
+    ("gemini", 1_000_000), ("qwen", 256_000), ("grok", 256_000),
+    ("deepseek", 128_000), ("llama", 128_000),
+]
+
+
+def context_window(model: str, ts=None) -> int:
+    """The model's max input window in tokens (0 if unknown). Drives the live
+    dashboard's context-fill gauge. Prefers the LiteLLM catalog, then a small
+    table of well-known sizes keyed by name substring."""
+    win = match_model(model, ts).get("context_window", 0)
+    if win:
+        return win
+    m = (model or "").lower()
+    for needle, size in _CTX_FALLBACKS:
+        if needle in m:
+            return size
+    return 0
 
 
 # ─── Period helpers ───────────────────────────────────────────────────────
@@ -1383,6 +1417,20 @@ def _tool_calls_detail(ex: dict, width: int) -> list[str]:
     return []
 
 
+def _context_sections_detail(ex: dict, width: int) -> list:
+    """A one-line breakdown of what this exchange added to the context, by
+    section (estimated tokens): `+18K ctx · files 12K · tool output 4K`."""
+    secs = ex.get("context_sections") or []
+    added = ex.get("context_added") or 0
+    if not secs or not added:
+        return []
+    parts = " · ".join(f"{lbl} {fmt_tokens(tk)}" for lbl, tk in secs)
+    line = f"{DIM}↳ ctx +{fmt_tokens(added)}{RESET}  {DIM}{parts}{RESET}"
+    if len(_strip_ansi(line)) > width:
+        line = _strip_ansi(line)[:width - 1] + "…"
+    return [line]
+
+
 def show_prompts(collect_fn, period_name: str | None = None, tool_filter: str | None = None,
                  session_filter: str | None = None, project_filter: str | None = None):
     """Show per-prompt/exchange token usage. `session_filter` narrows to one
@@ -1514,7 +1562,8 @@ def show_prompts(collect_fn, period_name: str | None = None, tool_filter: str | 
                 fmt_tokens(tok.get("cache_read", 0)), fmt_tokens(tok.get("cache_write", 0)),
                 ctx_cell, fmt_cost(ex.get("cost", 0)), comp_cell,
             ])
-            details.append([prompt_line] + _tool_calls_detail(ex, term_w))
+            details.append([prompt_line] + _tool_calls_detail(ex, term_w)
+                           + _context_sections_detail(ex, term_w))
 
         print_table(headers, rows, aligns, row_details=details)
         print()
@@ -3070,6 +3119,9 @@ def export_conversations(collect_fn, output_path: str,
             entry["context_tokens"] = ex["context_peak"]
         if ex.get("context_growth"):
             entry["context_growth"] = ex["context_growth"]
+        if ex.get("context_sections"):     # context added this exchange, by section
+            entry["context_added"] = ex.get("context_added", 0)
+            entry["context_sections"] = {lbl: tk for lbl, tk in ex["context_sections"]}
         if ex.get("compactions"):
             entry["compactions"] = ex["compactions"]
         if ex.get("tools_used"):

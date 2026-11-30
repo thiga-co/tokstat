@@ -10,11 +10,9 @@ Copyright (c) 2026 Olivier Bergeret
 from __future__ import annotations
 
 import inspect
-import io
 import sys
 import time
-from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from tokstat.cli import (
@@ -37,6 +35,7 @@ from tokstat.kiro_cli import (
 from tokstat.gemini_cli import (
     scan_gemini, scan_speed_gemini,
     _collect_all_exchanges as _collect_gemini,
+    _BASE as _GEMINI_BASE,
 )
 from tokstat.opencode_cli import (
     scan_opencode, scan_speed_opencode,
@@ -161,14 +160,19 @@ _TOOL_ALIASES = {
 
 
 def _scan_all(tool_filter: str | None, cutoff: datetime | None = None,
-              cutoff_end: datetime | None = None) -> tuple[list[dict], list[dict], list[tuple[str, int, str]]]:
-    """Run every registered scanner. Returns (records, speed_records, per_tool_counts)."""
+              cutoff_end: datetime | None = None,
+              exclude: set | None = None) -> tuple[list[dict], list[dict], list[tuple[str, int, str]]]:
+    """Run every registered scanner. Returns (records, speed_records, per_tool_counts).
+    `exclude` names tools to skip entirely (the live dashboard skips web-export
+    tools, which can never be an active session)."""
     records: list[dict] = []
     speed_records: list[dict] = []
     counts: list[tuple[str, int, str]] = []  # (tool, n_records, data_path)
 
     for tool_name, scan_fn, speed_fn, _collect, data_path, presence in _TOOLS:
         if tool_filter and tool_name != tool_filter:
+            continue
+        if exclude and tool_name in exclude:
             continue
         t_scan = time.monotonic()
         try:
@@ -201,13 +205,16 @@ def _scan_all(tool_filter: str | None, cutoff: datetime | None = None,
 
 
 def _collect_all_exchanges(cutoff: datetime, tool_filter: str | None = None,
-                           cutoff_end: datetime | None = None) -> tuple[list[dict], dict[str, int]]:
+                           cutoff_end: datetime | None = None,
+                           exclude: set | None = None) -> tuple[list[dict], dict[str, int]]:
     """Aggregate exchanges from every registered tool."""
     all_exchanges: list[dict] = []
     tool_counts: dict[str, int] = {}
 
     for tool_name, _scan, _speed, collect_fn, _path, _presence in _TOOLS:
         if tool_filter and tool_name != tool_filter:
+            continue
+        if exclude and tool_name in exclude:
             continue
         t_collect = time.monotonic()
         try:
@@ -332,55 +339,273 @@ def main(period_name: str | None = None, tool_filter: str | None = None,
                      session_filter=session_filter)
 
 
+def _live_window_cutoff(now: datetime) -> datetime:
+    """Earliest timestamp the live dashboard needs: today's data (for the
+    "today $" total) and at least the last ~65 min (for the 60-min burn
+    sparkline, even just after local midnight). Scanning from here keeps each
+    refresh cheap — cutoff-aware scanners skip everything older."""
+    local_midnight = now.astimezone().replace(
+        hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    return min(local_midnight, now - timedelta(minutes=65))
+
+
+# Imported web exports (claude.ai / ChatGPT) can never be a *live* session, and
+# their scanners are among the slowest — skip them in the live loop.
+_LIVE_EXCLUDE = {"Claude.ai", "ChatGPT"}
+
+# On-disk roots per tool, for the incremental cache's change-detection. A tool
+# listed here is re-scanned only when its store's fingerprint (file count, newest
+# mtime, total size) changes since the last tick — so a quiet system does ~zero
+# parsing and an active one re-parses only the tool that moved. Tools absent from
+# this map (Cursor/Kiro/Copilot — all cheap, sub-0.1s scanners) are re-scanned
+# every tick as before.
+_STORE_ROOTS = {
+    "Claude Code": [Path.home() / ".claude" / "projects"],
+    "Codex":       [Path.home() / ".codex" / "sessions"],
+    "Gemini CLI":  [_GEMINI_BASE],
+    "Antigravity": [_AG_CONV_DIR],
+    "opencode":    [_OPENCODE_DB, _OPENCODE_MSG_BASE],
+    "pi":          [_PI_SESSIONS],
+    "Qwen Code":   [_QWEN_PROJECTS],
+    "Copilot CLI": [_COPILOT_CLI_DB],
+}
+
+
+def _store_fingerprint(roots) -> tuple:
+    """A cheap (stat-only) signature of a tool's store: (file_count, newest
+    mtime, total size). Any append, new file or deletion changes it."""
+    n = 0
+    newest = 0.0
+    size = 0
+    for root in roots:
+        try:
+            if root.is_file():
+                st = root.stat()
+                n += 1
+                newest = max(newest, st.st_mtime)
+                size += st.st_size
+            elif root.is_dir():
+                for p in root.rglob("*"):
+                    try:
+                        st = p.stat()
+                        if not (st.st_mode & 0o170000 == 0o040000):  # skip dirs
+                            n += 1
+                            newest = max(newest, st.st_mtime)
+                            size += st.st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return (n, round(newest, 3), size)
+
+
+class _LiveScanCache:
+    """Per-tool incremental cache for the live dashboard. Holds the last
+    (fingerprint, records, exchanges) per tool and only re-runs a tool's scanner
+    when its store changed. One instance lives in the background scan thread, so
+    it needs no locking."""
+
+    def __init__(self):
+        self._tool = {}   # tool_name -> (fingerprint, records, exchanges)
+
+    def scan(self, tool_filter, cutoff, exclude):
+        records: list[dict] = []
+        exchanges: list[dict] = []
+        for tool_name, scan_fn, _speed, collect_fn, _path, _presence in _TOOLS:
+            if tool_filter and tool_name != tool_filter:
+                continue
+            if exclude and tool_name in exclude:
+                continue
+            roots = _STORE_ROOTS.get(tool_name)
+            fp = _store_fingerprint(roots) if roots else None
+            cached = self._tool.get(tool_name)
+            if cached is not None and fp is not None and cached[0] == fp:
+                recs, exs = cached[1], cached[2]
+            else:
+                try:
+                    if _supports_cutoff(scan_fn):
+                        recs = scan_fn(cutoff=cutoff, cutoff_end=None)
+                    else:
+                        recs = scan_fn()
+                except Exception:
+                    recs = []
+                try:
+                    exs, _ = collect_fn(cutoff, tool_filter, None)
+                except Exception:
+                    exs = []
+                self._tool[tool_name] = (fp, recs, exs)
+            records.extend(recs)
+            exchanges.extend(exs)
+        return records, exchanges
+
+
+def _scan_live(cache, tool_filter, now, project_filter, session_filter):
+    """One scan pass for the live dashboard, through the incremental `cache`:
+    all tools, scoped to the live window and any --tool/--project/--session
+    filter."""
+    cutoff = _live_window_cutoff(now)
+    records, exchanges = cache.scan(tool_filter, cutoff, _LIVE_EXCLUDE)
+    records = [r for r in records if r.get("ts") is not None and r["ts"] >= cutoff]
+    exchanges = [e for e in exchanges if e.get("ts") is not None and e["ts"] >= cutoff]
+    if project_filter:
+        records = [r for r in records if project_matches(r.get("project"), project_filter)]
+        exchanges = [e for e in exchanges if project_matches(e.get("project"), project_filter)]
+    if session_filter:
+        records = [r for r in records if session_matches(r.get("session_id"), session_filter)]
+        exchanges = [e for e in exchanges if session_matches(e.get("session_id"), session_filter)]
+    return records, exchanges
+
+
 def watch(period_name: str | None, tool_filter: str | None, interval: float,
           by_session: bool = False, by_project: bool = False,
-          project_filter: str | None = None, session_filter: str | None = None):
-    """Refresh the overview every `interval` seconds until Ctrl+C.
+          project_filter: str | None = None, session_filter: str | None = None,
+          once: bool = False):
+    """Live dashboard: a read-only, auto-refreshing "mission control" built
+    from the same local records/exchanges the static overview reads.
 
-    Uses cursor-home + erase-to-end-of-screen instead of full clear so the
-    redraw overwrites in place without flashing. Rows whose aggregated
-    metrics changed since the previous tick are marked with a yellow ◆.
+    Refreshes every `interval` seconds until Ctrl+C (or renders one frame and
+    exits with `once=True`, which is also used when stdout isn't a TTY).
+    Repaints with cursor-home + erase-to-EOL so the frame overwrites in place
+    without flashing. `--period`/`--by-session`/`--by-project` don't apply here
+    (the dashboard is inherently "now"-scoped); `--tool`/`--project`/`--session`
+    still narrow what it shows.
     """
+    import shutil
+    import threading
+    from tokstat._live import build_frame, LIVE_WINDOW_S
+    from tokstat.cli import collect_context as collect_context_claude
+    from tokstat.codex_cli import collect_context as collect_context_codex
+
     print(f"{tstamp()}{DIM}  Loading pricing from LiteLLM...{RESET}")
     load_pricing()
-    sys.stdout.write("\033[?25l")  # hide cursor during loop
-    sys.stdout.flush()
 
-    iteration = 0
-    prev_state: dict | None = None
+    scope_bits = []
+    if tool_filter:
+        scope_bits.append(f"tool {tool_filter}")
+    if project_filter:
+        scope_bits.append(f"project {project_filter}")
+    if session_filter:
+        scope_bits.append(f"session {session_filter}")
+    scope_note = "scope: " + " · ".join(scope_bits) if scope_bits else ""
+
+    cache = _LiveScanCache()
+
+    def scan_once():
+        """One data gather through the incremental cache. Returns
+        (now, records, exchanges, context, scan_seconds)."""
+        t0 = time.monotonic()
+        now = datetime.now(timezone.utc)
+        records, exchanges = _scan_live(cache, tool_filter, now,
+                                        project_filter, session_filter)
+        ctx_cutoff = now - timedelta(seconds=LIVE_WINDOW_S)
+        context = {}
+        for collector in (collect_context_claude, collect_context_codex):
+            try:
+                context.update(collector(cutoff=ctx_cutoff, session_filter=session_filter))
+            except Exception:
+                pass
+        return now, records, exchanges, context, time.monotonic() - t0
+
+    def render(snap, scanning):
+        size = shutil.get_terminal_size((120, 40))
+        # Render one column short of the real width: a glyph in the terminal's
+        # last column triggers auto-wrap, which shifts every following line and
+        # visibly breaks the boxes. Leaving the last column empty avoids it.
+        return build_frame(snap[1], snap[2], now=datetime.now(timezone.utc),
+                           width=max(60, size.columns - 1), height=max(20, size.lines),
+                           interval=interval, scope_note=scope_note,
+                           context=snap[3], scanned_at=snap[0], scanning=scanning,
+                           scan_s=snap[4])
+
+    # Scanning all tools can take several seconds; doing it inline would leave a
+    # blank screen while it runs. Instead a background thread refreshes the data
+    # while the main loop paints every second — the clock stays live and a
+    # "scanning…" marker shows when a refresh is in flight.
+    empty = (None, [], [], {}, 0.0)
+    if once:
+        print(render(scan_once(), False))
+        return
+
+    state = {"snap": empty, "scanning": True}
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def scan_loop():
+        while not stop.is_set():
+            with lock:
+                state["scanning"] = True
+            try:
+                snap = scan_once()
+                with lock:
+                    state["snap"] = snap
+            except Exception:
+                pass
+            with lock:
+                state["scanning"] = False
+            stop.wait(max(interval, 3.0))   # don't hammer the disk
+
+    worker = threading.Thread(target=scan_loop, daemon=True)
+    worker.start()
+
+    sys.stdout.write("\033[?25l\033[2J")  # hide cursor, clear once
+    sys.stdout.flush()
     try:
         while True:
-            iteration += 1
-            suffix = (f"  {DIM}— watching, refresh #{iteration} every {interval:g}s "
-                      f"(Ctrl+C to stop){RESET}")
-            # Render into a buffer so we can rewrite each line with a
-            # trailing erase-to-EOL — avoids leftover chars when a new line
-            # is shorter than the previous frame's line at that position.
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                ok, state = _render_overview(period_name, tool_filter,
-                                             header_suffix=suffix,
-                                             prev_state=prev_state,
-                                             by_session=by_session,
-                                             by_project=by_project,
-                                             project_filter=project_filter,
-                                             session_filter=session_filter)
-            output = buf.getvalue()
-
-            sys.stdout.write("\033[H")  # cursor home, no clear
-            for line in output.split("\n"):
-                sys.stdout.write(line + "\033[K\n")  # erase rest of line
-            sys.stdout.write("\033[J")  # erase any leftover lines below
+            with lock:
+                snap, scanning = state["snap"], state["scanning"]
+            frame = render(snap, scanning)
+            sys.stdout.write("\033[H")
+            for line in frame.split("\n"):
+                sys.stdout.write(line + "\033[K\n")
+            sys.stdout.write("\033[J")
             sys.stdout.flush()
-            if not ok:
-                return
-            prev_state = state
-            time.sleep(interval)
+            time.sleep(min(interval, 1.0))   # repaint ~1s for a live clock
     except KeyboardInterrupt:
-        print(f"\n  {DIM}Stopped after {iteration} refresh(es).{RESET}\n")
+        print(f"\n  {DIM}Stopped.{RESET}\n")
     finally:
-        sys.stdout.write("\033[?25h")  # show cursor again
+        stop.set()
+        sys.stdout.write("\033[?25h")
         sys.stdout.flush()
+
+
+def show_context(period_name, tool_filter, project_filter, session_filter,
+                 by_project=False):
+    """`tokstat --context` — a per-turn context-usage explorer: one row per
+    exchange (tokens spent, context added, prompt start), with the context
+    impact BY TYPE and tool usage BY TYPE on a detail line, grouped by session
+    (default) or project. Claude Code & Codex only (the harnesses that record
+    per-exchange context composition)."""
+    import shutil
+    from tokstat._live import render_context_report
+
+    print(f"{tstamp()}{DIM}  Loading pricing from LiteLLM...{RESET}")
+    load_pricing()
+    try:
+        cutoff, cutoff_end, period_label = resolve_period(period_name)
+    except ValueError as e:
+        print(f"\n  {RED}{e}{RESET}\n")
+        return
+
+    # Only the two harnesses that attribute per-exchange context composition.
+    exclude = {t[0] for t in _TOOLS} - {"Claude Code", "Codex"}
+    try:
+        exchanges, _ = _collect_all_exchanges(cutoff, tool_filter, cutoff_end,
+                                              exclude=exclude)
+    except Exception:
+        exchanges = []
+    exchanges = [e for e in exchanges if e.get("ts") is not None
+                 and e["ts"] >= cutoff
+                 and (cutoff_end is None or e["ts"] < cutoff_end)]
+    if project_filter:
+        exchanges = [e for e in exchanges
+                     if project_matches(e.get("project"), project_filter)]
+    if session_filter:
+        exchanges = [e for e in exchanges
+                     if session_matches(e.get("session_id"), session_filter)]
+
+    width = max(80, shutil.get_terminal_size((120, 40)).columns - 1)
+    print(render_context_report(exchanges, period_label,
+                                by_project=by_project, width=width))
 
 
 # ─── CLI ─────────────────────────────────────────────────────────────────────
@@ -388,8 +613,8 @@ def watch(period_name: str | None, tool_filter: str | None, interval: float,
 _KNOWN_FLAGS = {
     "--help", "-h", "--version", "-V", "--prompts", "-p", "--anomalies",
     "--plan", "--activity", "--total", "--impact", "--by-session", "--by-project",
-    "--tool-use", "--session", "--project",
-    "--export", "--period", "--since", "--tool", "--watch", "-w",
+    "--tool-use", "--session", "--project", "--context",
+    "--export", "--period", "--since", "--tool", "--watch", "-w", "--once",
 }
 
 _DEFAULT_WATCH_INTERVAL = 5.0
@@ -459,11 +684,18 @@ def show_help():
   tokstat --activity                       Activity calendar (GitHub-style, by day)
   tokstat --total                          Compact totals (tokens + cost + data span)
   tokstat --tool-use                       Timeline of tool calls (file/command + time)
+  tokstat --context  [--by-project]        Context usage turn by turn: tokens, context
+                                           added, prompt start — with context impact
+                                           BY TYPE × tools BY TYPE per turn, grouped by
+                                           session (or project). Claude Code & Codex.
   tokstat --impact [region]                Energy & CO₂ estimate (EcoLogits;
                                            region: world/eu/france/us/green)
   tokstat --plan                           Cost breakdown + optimization tips
   tokstat --export   [file.json]           Export all exchanges to JSON
-  tokstat --watch    [-w] [SECONDS]        Refresh overview live (default 5s, Ctrl+C to stop)
+  tokstat --watch    [-w] [SECONDS]        Live dashboard — active sessions, burn
+                                           rate, breakdown, events, and the focused
+                                           session's context fill + composition
+                                           (default 5s, Ctrl+C; --once = one frame)
   tokstat --version  [-V]                  Show version
   tokstat --help     [-h]                  This help
 
@@ -532,14 +764,18 @@ def cli():
 
     watch_interval = _parse_watch_interval(args)
     if watch_interval is not None:
-        if any(f in args for f in ("--prompts", "-p", "--anomalies", "--plan", "--export")):
+        if any(f in args for f in ("--prompts", "-p", "--anomalies", "--plan",
+                                   "--export", "--context")):
             print(f"\n  {RED}--watch only applies to the default overview mode.{RESET}\n")
             sys.exit(1)
         watch(period, tool, watch_interval, by_session=by_session,
-              by_project=by_project, project_filter=project, session_filter=session)
+              by_project=by_project, project_filter=project, session_filter=session,
+              once="--once" in args)
         return
 
-    if "--prompts" in args or "-p" in args:
+    if "--context" in args:
+        show_context(period, tool, project, session, by_project=by_project)
+    elif "--prompts" in args or "-p" in args:
         show_prompts(_collect_all_exchanges, period, tool,
                      session_filter=_arg_value(args, "--session"),
                      project_filter=project)

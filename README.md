@@ -33,7 +33,8 @@ tokstat --period "30 days"           # pick a window (default: today)
 tokstat --prompts                    # per-exchange detail (tokens, tools, cost)
 tokstat --total --tool codex         # compact totals for one tool
 tokstat --impact                     # energy & CO₂ estimate
-tokstat --watch                      # live, refreshing overview
+tokstat --context                    # context usage turn by turn (tokens, context, prompt + breakdown)
+tokstat --watch                      # live dashboard: active sessions, burn rate, events
 ```
 
 Scope any view with `--tool`, `--project`, `--session` and `--period` — e.g.

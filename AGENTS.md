@@ -45,6 +45,67 @@ src/tokstat/
   unified_cli.py    The `tokstat` command: imports every scan_* and aggregates
                     across all tools into one overview.
   _ecologits.py     Energy/carbon model (for --impact).
+  _live.py          The `tokstat --watch` live dashboard: a read-only,
+                    auto-refreshing view of bordered panels (active sessions with
+                    a per-row context-fill gauge, burn rate, breakdown, events,
+                    and a CONTEXT panel for the focused session) built from the
+                    SAME records/exchanges the static overview reads. Pure render
+                    (box drawing, gauges, sparklines) + light aggregation;
+                    unified_cli.watch() scans once per tick and hands it
+                    (records, exchanges, context). Columns are assembled by
+                    " ".join so widths always sum exactly — never hand-count
+                    gaps. The context map merges two collectors:
+                      • cli.collect_context (Claude Code): total + fill gauge
+                        EXACT (usage + context_window from _core); system/tools
+                        overhead from the exact api-request-shape but token-sized
+                        by estimate; dynamic buckets are estimates ranking
+                        contributors, NOT a pie summing to the total (images are
+                        base64, prompt_snapshot is a full-history dup — both
+                        handled specially). Overhead shows only when the session
+                        has an api-request-shape (~recent sessions).
+                      • codex_cli.collect_context (Codex): total + window are
+                        EXACT (last_token_usage.input_tokens + the logged
+                        model_context_window). Composition IS reconstructed: the
+                        rollout logs all content (response_item.*; the bulk is
+                        custom_tool_call_output), but its running total can exceed
+                        the window, so Codex keeps a pinned prefix (instructions +
+                        tool schemas) + the most-recent items that fit — the
+                        collector mirrors that by keeping the prefix and walking
+                        convo items newest-first to the exact total, then buckets
+                        them (chars≈/4 estimate). Skip event_msg/item_completed
+                        (it re-wraps the items — double-count).
+                    The CONTEXT panel lists a fill gauge for EVERY live session
+                    (ordered like the sessions table) + composition detail for
+                    the first one that exposes it. Performance: watch() scans in
+                    a BACKGROUND THREAD (the paint loop repaints ~1s for a live
+                    clock and a "scanning…/updated Ns ago" marker — the first
+                    frame shows instantly, never a blank screen) and through an
+                    incremental cache (unified_cli._LiveScanCache): per tool it
+                    re-runs the scanner only when the store's stat-only
+                    fingerprint (_store_fingerprint over _STORE_ROOTS: file
+                    count, newest mtime, total size) changed since last tick. A
+                    quiet system does ~zero parsing (cold ~8s → cached ~0.15s);
+                    web exports (Claude.ai/ChatGPT) are excluded — never live.
+                    This module ALSO renders `tokstat --context`
+                    (render_context_report): a per-turn context-usage explorer,
+                    NOT a live snapshot. ONE line per exchange (turn), as clean
+                    aligned columns: # | Time | Tokens (input+output) | Ctx added
+                    | context impact BY TYPE (files / tool output / thinking /
+                    messages / images, from context_sections) | tool usage BY TYPE
+                    (tools_used) | prompt start. The three variable columns
+                    (context-by-type, tools, prompt) split the line's leftover
+                    width by budget; _fit_sections/_fit_tools (via _greedy) fit
+                    the first two by dropping whole trailing items with a '…'
+                    (never a mid-item cut that loses color), the prompt is cut
+                    char-wise. Session tag prefixes the prompt under
+                    --by-project. Turns group by session (default) or project
+                    (--by-project), newest first.
+                    Tokens are EXACT; context-by-type sizes are chars≈/4
+                    estimates (labelled). unified_cli.show_context feeds it the
+                    period's exchanges from the only two harnesses that attribute
+                    per-exchange context composition (Claude Code + Codex); image
+                    blobs/paths in a prompt are reduced to '[image]' (never leak
+                    a path).
   _web.py           Shared web-export helpers.
   __init__.py       Re-exports __version__ only.
 ```
