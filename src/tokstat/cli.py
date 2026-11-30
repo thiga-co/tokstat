@@ -10,7 +10,7 @@ Copyright (c) 2026 Olivier Bergeret
 
 from __future__ import annotations
 
-__version__ = "1.34.1"
+__version__ = "1.43.0"
 
 import json
 import sys
@@ -29,7 +29,7 @@ from tokstat._core import (
     show_overview_tables, show_prompts, show_anomalies, show_plan,
     show_activity, show_total, show_impact, show_tool_use, tool_target,
     export_conversations, _parse_period, _parse_region, print_update_notice,
-    print_retention_alerts, project_matches,
+    print_retention_alerts, project_matches, context_window, session_matches,
 )
 
 # Register Claude Code color
@@ -263,13 +263,26 @@ def _extract_exchanges(jsonl_path: str) -> list[dict]:
                     "context_peak": 0, "context_first": None, "context_last": 0,
                     "compactions": pending_compactions,
                     "tool_calls": [],
+                    # Chars added to the context this exchange, by section — turned
+                    # into estimated tokens at finalize (for --prompts/--export).
+                    "_sections": {"files": 0, "tool_output": 0, "thinking": 0,
+                                  "messages": len(text), "images": 0},
+                    "_name_by_id": {},
                 }
                 pending_compactions = []
             elif current and isinstance(content, list):
                 if rec_ts:
                     current["last_ts"] = rec_ts       # tool_result — mid-exchange
                 for c in content:
-                    if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("is_error"):
+                    if not isinstance(c, dict) or c.get("type") != "tool_result":
+                        continue
+                    # Attribute the result's size to a context section: a Read's
+                    # output is "files", anything else is "tool output".
+                    nm = current["_name_by_id"].get(c.get("tool_use_id"))
+                    clen = len(json.dumps(c.get("content"), default=str))
+                    key = "files" if nm == "Read" else "tool_output"
+                    current["_sections"][key] += clen
+                    if c.get("is_error"):
                         err = c.get("content", "")
                         if isinstance(err, list):
                             err = " ".join(str(e) for e in err)
@@ -334,13 +347,23 @@ def _extract_exchanges(jsonl_path: str) -> list[dict]:
             if isinstance(content, list):
                 for c in content:
                     if isinstance(c, dict):
-                        if c.get("type") == "text":
+                        ctype = c.get("type")
+                        if ctype == "text":
                             t = c.get("text", "").strip()
                             if t:
                                 current["assistant_texts"].append(t)
-                        elif c.get("type") == "tool_use":
+                                current["_sections"]["messages"] += len(t)
+                        elif ctype == "thinking":
+                            current["_sections"]["thinking"] += len(
+                                json.dumps(c.get("thinking", ""), default=str))
+                        elif ctype == "image":
+                            current["_sections"]["images"] += 1
+                        elif ctype == "tool_use":
                             name = c.get("name", "unknown")
                             current["tools_used"][name] += 1
+                            current["_name_by_id"][c.get("id")] = name
+                            current["_sections"]["messages"] += len(
+                                json.dumps(c.get("input") or {}, default=str))
                             current["tool_calls"].append({
                                 "ts": rec_ts, "name": name,
                                 "target": tool_target(name, c.get("input") or {}),
@@ -363,6 +386,20 @@ def _extract_exchanges(jsonl_path: str) -> list[dict]:
         if first is not None:
             ex["context_growth"] = max(ex.get("context_last", 0) - first, 0)
         ex.pop("context_last", None)
+        # Context added this exchange, by section (estimated tokens).
+        sec = ex.pop("_sections", None) or {}
+        ex.pop("_name_by_id", None)
+        parts = [
+            ("files read",  _tok(sec.get("files", 0))),
+            ("tool output", _tok(sec.get("tool_output", 0))),
+            ("thinking",    _tok(sec.get("thinking", 0))),
+            ("messages",    _tok(sec.get("messages", 0))),
+            ("images",      sec.get("images", 0) * _IMG_TOK),
+        ]
+        parts = [(lbl, tk) for lbl, tk in parts if tk > 0]
+        parts.sort(key=lambda x: -x[1])
+        ex["context_sections"] = parts
+        ex["context_added"] = sum(tk for _, tk in parts)
     return exchanges
 
 
@@ -406,6 +443,229 @@ def _collect_all_exchanges(cutoff: datetime, tool_filter: str | None = None,
 
     _warm_worktree_cache(set(e.get("project") or "unknown" for e in all_exchanges))
     return all_exchanges, tool_counts
+
+
+# ─── Context composition (for the --watch live dashboard) ─────────────────────
+
+# Rough token-per-image estimate. Images are base64 in the transcript, so their
+# char count is meaningless for tokens; Anthropic bills a vision image at a flat
+# ~1.1–1.6k tokens depending on size. One honest constant beats a char guess.
+_IMG_TOK = 1400
+# Characters per token. English prose ≈ 4; structured JSON (tool schemas, tool
+# results) is denser (~3.3) but we use one figure and label everything derived
+# from it as an estimate.
+_CHARS_PER_TOK = 4.0
+
+# Attachment subtypes that are a full re-serialization of the conversation, not a
+# separate thing *in* the window — counting them would double the history.
+_ATTACH_SKIP = {"prompt_snapshot"}
+
+
+def _tok(chars: int) -> int:
+    return int(round(chars / _CHARS_PER_TOK))
+
+
+def collect_context(cutoff=None, session_filter=None) -> dict:
+    """Per-session context composition for Claude Code sessions, for the live
+    dashboard's CONTEXT panel.
+
+    Returns {session_id: info}, where info is:
+        {
+          "model": str, "project": str, "ts": datetime,
+          "total": int,          # EXACT current context tokens (last turn usage)
+          "window": int,         # model max input window (0 if unknown)
+          "compactions": int,    # compaction events in this session
+          "system": int,         # EXACT-source, estimated tokens (system prompt)
+          "tools": int,          # EXACT-source, estimated tokens (tool defs)
+          "tools_top": [(name, tok), ...],   # biggest tool definitions
+          "dynamic": [(label, tok), ...],    # ESTIMATED biggest dynamic buckets,
+                                             # scoped to since the last compaction
+        }
+
+    The total/window/gauge are exact; system/tools come from the exact
+    `api-request-shape` record but are sized with a chars/token estimate; the
+    dynamic buckets are estimates (char-based for text, flat per image) and are
+    NOT forced to sum to the total — they rank "what's eating the window", not a
+    precise pie. Images (base64) and `prompt_snapshot` (a full-history dup) are
+    handled specially so they don't blow the numbers up. See the memory note
+    `claude-code-context-composition-sources` for why.
+    """
+    base = Path.home() / ".claude" / "projects"
+    if not base.exists():
+        return {}
+    cutoff_ts = cutoff.timestamp() if cutoff else None
+    out: dict = {}
+
+    for proj_dir in base.iterdir():
+        if not proj_dir.is_dir():
+            continue
+        for jsonl_file in proj_dir.rglob("*.jsonl"):
+            sid = jsonl_file.stem
+            if session_filter and not session_matches(sid, session_filter):
+                continue
+            try:
+                if cutoff_ts and jsonl_file.stat().st_mtime < cutoff_ts:
+                    continue
+            except OSError:
+                continue
+            info = _context_of_file(str(jsonl_file))
+            if info:
+                info["session_id"] = sid
+                out[sid] = info
+    return out
+
+
+def _context_of_file(path: str) -> dict | None:
+    last_model = None
+    last_usage = None
+    last_ts = None
+    project = None
+    sys_chars = 0
+    tool_chars: list = []      # [(name, chars)]
+    compactions = 0
+    name_by_id: dict = {}
+    # Dynamic buckets (chars), reset at every compaction boundary so they reflect
+    # the *current* window, not the whole session.
+    buckets = {"files": 0, "tool_output": 0, "thinking": 0,
+               "messages": 0, "injected": 0}
+    images = 0
+    tools_called: dict = {}     # tool name -> call count (this window)
+    trend: list = []            # context size per assistant turn (this window)
+
+    def _reset_dynamic():
+        for k in buckets:
+            buckets[k] = 0
+        name_by_id.clear()
+        tools_called.clear()
+        del trend[:]
+
+    try:
+        with open(path, "r", errors="replace") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    r = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                t = r.get("type")
+
+                if t == "system" and r.get("subtype") == "compact_boundary":
+                    compactions += 1
+                    images = 0
+                    _reset_dynamic()
+                    continue
+
+                if t == "api-request-shape":
+                    shape = r.get("shape") or {}
+                    sysb = shape.get("system") or []
+                    sys_chars = len(json.dumps(sysb, default=str))
+                    tools = shape.get("tools") or []
+                    tool_chars = [(tl.get("name", "?"),
+                                   len(json.dumps(tl, default=str)))
+                                  for tl in tools if isinstance(tl, dict)]
+                    continue
+
+                if t == "attachment":
+                    a = r.get("attachment") or {}
+                    if a.get("type") in _ATTACH_SKIP:
+                        continue
+                    buckets["injected"] += len(json.dumps(a, default=str))
+                    continue
+
+                if t not in ("assistant", "user"):
+                    continue
+
+                ts_str = r.get("timestamp")
+                try:
+                    rts = (datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                           if ts_str else None)
+                except (ValueError, AttributeError):
+                    rts = None
+                if rts:
+                    last_ts = rts
+                if r.get("cwd"):
+                    project = r.get("cwd")
+
+                msg = r.get("message") or {}
+                if not isinstance(msg, dict):
+                    continue
+                u = msg.get("usage")
+                if u:
+                    last_usage = u
+                    last_model = msg.get("model") or last_model
+                    ctx_now = (u.get("input_tokens", 0)
+                               + u.get("cache_read_input_tokens", 0)
+                               + u.get("cache_creation_input_tokens", 0))
+                    # Context is constant within a turn (streaming re-logs the
+                    # same usage); collapse consecutive equals → one per turn.
+                    if ctx_now and (not trend or trend[-1] != ctx_now):
+                        trend.append(ctx_now)
+                content = msg.get("content")
+                if isinstance(content, str):
+                    buckets["messages"] += len(content)
+                    continue
+                if not isinstance(content, list):
+                    continue
+                for b in content:
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "tool_use":
+                        nm = b.get("name") or "?"
+                        name_by_id[b.get("id")] = nm
+                        tools_called[nm] = tools_called.get(nm, 0) + 1
+                        buckets["messages"] += len(json.dumps(b.get("input") or {}, default=str))
+                    elif bt == "tool_result":
+                        nm = name_by_id.get(b.get("tool_use_id"))
+                        clen = len(json.dumps(b.get("content"), default=str))
+                        if nm == "Read":
+                            buckets["files"] += clen
+                        else:
+                            buckets["tool_output"] += clen
+                    elif bt == "thinking":
+                        buckets["thinking"] += len(json.dumps(b.get("thinking", ""), default=str))
+                    elif bt == "text":
+                        buckets["messages"] += len(b.get("text", ""))
+                    elif bt == "image":
+                        images += 1
+    except (OSError, IOError):
+        return None
+
+    if not last_usage:
+        return None
+    total = (last_usage.get("input_tokens", 0)
+             + last_usage.get("cache_read_input_tokens", 0)
+             + last_usage.get("cache_creation_input_tokens", 0))
+    if total <= 0:
+        return None
+
+    tool_chars.sort(key=lambda x: -x[1])
+    dynamic = [
+        ("files read",   _tok(buckets["files"])),
+        ("tool output",  _tok(buckets["tool_output"])),
+        ("instructions", _tok(buckets["injected"])),
+        ("thinking",     _tok(buckets["thinking"])),
+        ("messages",     _tok(buckets["messages"])),
+        ("images",       images * _IMG_TOK),
+    ]
+    dynamic = [(lbl, tk) for lbl, tk in dynamic if tk > 0]
+    dynamic.sort(key=lambda x: -x[1])
+
+    return {
+        "tool": "Claude Code",
+        "model": last_model or "", "project": project or "unknown",
+        "ts": last_ts, "total": total,
+        "window": context_window(last_model, last_ts),
+        "compactions": compactions,
+        "system": _tok(sys_chars),
+        "tools": _tok(sum(c for _, c in tool_chars)),
+        "tools_top": [(n, _tok(c)) for n, c in tool_chars[:4]],
+        "dynamic": dynamic,
+        "calls": sorted(tools_called.items(), key=lambda x: -x[1]),
+        "trend": list(trend),
+    }
 
 
 # ─── Main (aggregated overview) ──────────────────────────────────────────────

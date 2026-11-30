@@ -28,7 +28,7 @@ from tokstat._core import (
     show_overview_tables, show_prompts, show_anomalies, show_plan,
     show_activity, show_total, show_impact, show_tool_use, tool_target,
     export_conversations, _parse_period, _parse_region, print_update_notice,
-    print_retention_alerts, project_matches,
+    print_retention_alerts, project_matches, context_window, session_matches,
 )
 
 # Register Codex color
@@ -36,6 +36,141 @@ TOOL_COLORS["Codex"] = GREEN
 
 
 # ─── Scanners ────────────────────────────────────────────────────────────────
+
+_CODEX_CHARS_PER_TOK = 4.0
+
+
+def _ctok(obj) -> int:
+    try:
+        return int(round(len(json.dumps(obj, default=str)) / _CODEX_CHARS_PER_TOK))
+    except (TypeError, ValueError):
+        return 0
+
+
+def collect_context(cutoff=None, session_filter=None) -> dict:
+    """Per-session context composition for Codex rollouts, for the --watch
+    CONTEXT panel and the sessions table's gauge.
+
+    Exact parts: `total` (last_token_usage.input_tokens — already includes cache,
+    the Codex token family) and `window` (model_context_window, logged verbatim).
+
+    Composition: Codex logs the full conversation (messages, reasoning, tool
+    calls, tool outputs) AND re-sends a pinned prefix (system instructions + tool
+    schemas) each turn, but the running total of logged content can exceed the
+    window — Codex keeps the pinned prefix plus the most recent items that fit.
+    So we reconstruct the *current* window by keeping the pinned prefix and
+    walking conversation items newest-first until we reach the exact `total`,
+    then bucket those by kind. Token sizes are chars/≈4 estimates (no tokenizer),
+    labelled estimated; the gauge/total/window are exact. (This replaces the
+    earlier, wrong "truncates silently → n/a" verdict.)
+    """
+    base = Path.home() / ".codex" / "sessions"
+    if not base.exists():
+        return {}
+    cutoff_ts = cutoff.timestamp() if cutoff else None
+    out: dict = {}
+    for jsonl_file in base.rglob("*.jsonl"):
+        sid = jsonl_file.stem
+        if session_filter and not session_matches(sid, session_filter):
+            continue
+        try:
+            if cutoff_ts and jsonl_file.stat().st_mtime < cutoff_ts:
+                continue
+        except OSError:
+            continue
+        window = 0
+        total = 0
+        model = ""
+        project = "unknown"
+        last_ts = None
+        tools_tok = 0            # pinned: tool/function schemas
+        instr_tok = 0            # pinned: developer/system instructions
+        convo: list = []         # [(category, tokens)] in file order
+        tools_called: dict = {}  # tool name -> call count
+        trend: list = []         # context size per turn (last_token_usage.input)
+        try:
+            with open(jsonl_file, "r", errors="replace") as fh:
+                for raw in fh:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        r = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    ts_str = r.get("timestamp")
+                    try:
+                        if ts_str:
+                            last_ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                    except (ValueError, AttributeError):
+                        pass
+                    if r.get("type") == "turn_context":
+                        tc = r.get("payload") or r
+                        model = tc.get("model") or model
+                        project = tc.get("cwd") or project
+                        continue
+                    p = r.get("payload")
+                    if not isinstance(p, dict):
+                        continue
+                    pt = p.get("type")
+                    if pt == "task_started":
+                        window = p.get("model_context_window") or window
+                    elif pt == "token_count":
+                        info = p.get("info") or {}
+                        window = window or info.get("model_context_window") or 0
+                        ltu = info.get("last_token_usage") or {}
+                        if ltu.get("input_tokens"):
+                            total = ltu["input_tokens"]
+                            if not trend or trend[-1] != total:
+                                trend.append(total)
+                    # Content items (response_item.*). event_msg/item_completed
+                    # wraps the same items — skip it so we don't double-count.
+                    elif pt == "additional_tools":
+                        tools_tok += _ctok(p.get("tools") or p)
+                    elif pt == "message":
+                        if p.get("role") == "developer":
+                            instr_tok += _ctok(p.get("content"))
+                        else:
+                            convo.append(("messages", _ctok(p.get("content"))))
+                    elif pt == "reasoning":
+                        convo.append(("thinking", _ctok(p.get("summary") or p.get("content"))))
+                    elif pt in ("function_call", "custom_tool_call"):
+                        nm = p.get("name") or p.get("tool_name") or "tool"
+                        tools_called[nm] = tools_called.get(nm, 0) + 1
+                        convo.append(("tool calls", _ctok(p.get("arguments") or p.get("input"))))
+                    elif pt in ("function_call_output", "custom_tool_call_output"):
+                        convo.append(("tool output", _ctok(p.get("output"))))
+        except (OSError, IOError):
+            continue
+        if total <= 0:
+            continue
+
+        # Keep the pinned prefix + most-recent conversation that fits the window.
+        budget = max(0, total - tools_tok - instr_tok)
+        kept: dict = {}
+        acc = 0
+        for cat, tok in reversed(convo):
+            if acc >= budget:
+                break
+            take = min(tok, budget - acc)
+            if take > 0:
+                kept[cat] = kept.get(cat, 0) + take
+                acc += take
+        dynamic = sorted(kept.items(), key=lambda x: -x[1])
+
+        out[sid] = {
+            "session_id": sid, "tool": "Codex",
+            "model": model or "", "project": project,
+            "ts": last_ts, "total": total,
+            "window": int(window) if window else context_window(model, last_ts),
+            "compactions": 0,
+            "system": instr_tok, "tools": tools_tok, "tools_top": [],
+            "dynamic": dynamic,
+            "calls": sorted(tools_called.items(), key=lambda x: -x[1]),
+            "trend": list(trend),
+        }
+    return out
+
 
 def scan_codex() -> list[dict]:
     """Scan Codex session JSONL files for token usage.
@@ -339,6 +474,8 @@ def _extract_exchanges_codex(jsonl_path: str) -> list[dict]:
                 "context_peak": 0, "context_first": None, "context_last": 0,
                 "compactions": pending_compactions,
                 "tool_calls": [],
+                "_sections": {"files": 0, "tool_output": 0, "thinking": 0,
+                              "messages": _ctok(text), "images": 0},
             }
             pending_compactions = []
 
@@ -362,9 +499,23 @@ def _extract_exchanges_codex(jsonl_path: str) -> list[dict]:
             # tools.exec_command({"cmd":"…"}) or an apply_patch heredoc.
             if not target and isinstance(payload.get("input"), str):
                 target = _codex_input_target(payload["input"])
+            if "_sections" in current:
+                current["_sections"]["messages"] += _ctok(
+                    payload.get("arguments") or payload.get("input"))
             current["tool_calls"].append({
                 "ts": ts, "name": name, "target": target, "error": False,
             })
+
+        elif (rec_type == "response_item"
+              and payload.get("type") in ("function_call_output",
+                                          "custom_tool_call_output")
+              and current and "_sections" in current):
+            current["_sections"]["tool_output"] += _ctok(payload.get("output"))
+
+        elif (rec_type == "response_item" and payload.get("type") == "reasoning"
+              and current and "_sections" in current):
+            current["_sections"]["thinking"] += _ctok(
+                payload.get("summary") or payload.get("content"))
 
         elif rec_type == "response_item" and payload.get("role") == "assistant" and current:
             if ts:
@@ -377,6 +528,8 @@ def _extract_exchanges_codex(jsonl_path: str) -> list[dict]:
                     t = c.get("text", "").strip()
                     if t:
                         current["assistant_texts"].append(t)
+                        if "_sections" in current:
+                            current["_sections"]["messages"] += _ctok(t)
 
         elif rec_type == "event_msg" and payload.get("type") == "token_count" and current:
             if ts:
@@ -426,6 +579,14 @@ def _extract_exchanges_codex(jsonl_path: str) -> list[dict]:
         if first is not None:
             ex["context_growth"] = max(ex.get("context_last", 0) - first, 0)
         ex.pop("context_last", None)
+        sec = ex.pop("_sections", None) or {}
+        parts = [(lbl, sec.get(k, 0)) for lbl, k in
+                 (("files read", "files"), ("tool output", "tool_output"),
+                  ("thinking", "thinking"), ("messages", "messages"))]
+        parts = [(lbl, tk) for lbl, tk in parts if tk > 0]
+        parts.sort(key=lambda x: -x[1])
+        ex["context_sections"] = parts
+        ex["context_added"] = sum(tk for _, tk in parts)
     return exchanges
 
 
