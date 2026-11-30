@@ -10,7 +10,7 @@ Copyright (c) 2026 Olivier Bergeret
 
 from __future__ import annotations
 
-__version__ = "1.43.0"
+__version__ = "1.43.1"
 
 import json
 import sys
@@ -245,13 +245,17 @@ def _extract_exchanges(jsonl_path: str) -> list[dict]:
                 if current:
                     exchanges.append(current)
                 text = ""
+                n_prompt_img = 0
                 if isinstance(content, str):
                     text = content.strip()
                 elif isinstance(content, list):
                     for c in content:
-                        if isinstance(c, dict) and c.get("type") == "text":
+                        if not isinstance(c, dict):
+                            continue
+                        if c.get("type") == "text" and not text:
                             text = c.get("text", "").strip()
-                            break
+                        elif c.get("type") == "image":
+                            n_prompt_img += 1
                 ts = rec_ts
                 current = {
                     "user_text": text, "assistant_texts": [], "tool_errors": [],
@@ -266,7 +270,7 @@ def _extract_exchanges(jsonl_path: str) -> list[dict]:
                     # Chars added to the context this exchange, by section — turned
                     # into estimated tokens at finalize (for --prompts/--export).
                     "_sections": {"files": 0, "tool_output": 0, "thinking": 0,
-                                  "messages": len(text), "images": 0},
+                                  "messages": len(text), "images": n_prompt_img},
                     "_name_by_id": {},
                 }
                 pending_compactions = []
@@ -279,9 +283,10 @@ def _extract_exchanges(jsonl_path: str) -> list[dict]:
                     # Attribute the result's size to a context section: a Read's
                     # output is "files", anything else is "tool output".
                     nm = current["_name_by_id"].get(c.get("tool_use_id"))
-                    clen = len(json.dumps(c.get("content"), default=str))
+                    clen, nimg = _result_size(c.get("content"))
                     key = "files" if nm == "Read" else "tool_output"
                     current["_sections"][key] += clen
+                    current["_sections"]["images"] += nimg
                     if c.get("is_error"):
                         err = c.get("content", "")
                         if isinstance(err, list):
@@ -465,6 +470,27 @@ def _tok(chars: int) -> int:
     return int(round(chars / _CHARS_PER_TOK))
 
 
+def _result_size(content) -> tuple:
+    """(chars, images) of a tool_result's content. Image blocks are base64 in
+    the transcript, so their length says nothing about tokens: they are counted
+    apart (priced at _IMG_TOK each) and left out of the char total."""
+    if isinstance(content, list):
+        chars = imgs = 0
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "image":
+                imgs += 1
+            elif isinstance(b, list):
+                c, i = _result_size(b)
+                chars += c
+                imgs += i
+            else:
+                chars += len(json.dumps(b, default=str))
+        return chars, imgs
+    if content is None:
+        return 0, 0
+    return len(json.dumps(content, default=str)), 0
+
+
 def collect_context(cutoff=None, session_filter=None) -> dict:
     """Per-session context composition for Claude Code sessions, for the live
     dashboard's CONTEXT panel.
@@ -619,7 +645,8 @@ def _context_of_file(path: str) -> dict | None:
                         buckets["messages"] += len(json.dumps(b.get("input") or {}, default=str))
                     elif bt == "tool_result":
                         nm = name_by_id.get(b.get("tool_use_id"))
-                        clen = len(json.dumps(b.get("content"), default=str))
+                        clen, nimg = _result_size(b.get("content"))
+                        images += nimg
                         if nm == "Read":
                             buckets["files"] += clen
                         else:
