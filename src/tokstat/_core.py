@@ -1924,6 +1924,163 @@ def _reco_google(mp: float) -> None:
               f"API for Gemini CLI. {proj}")
 
 
+def _cheaper_alt(model: str):
+    """(name, ratio) of a same-family model that's 1.5–8x cheaper on output,
+    or None. Used to suggest a cheaper model for simple tasks."""
+    price = match_model(model)
+    if price.get("output", 0) <= 0:
+        return None
+    family_keywords = {"claude": "claude", "gpt": "gpt", "gemini": "gemini",
+                       "qwen": "qwen", "llama": "llama", "mistral": "mistral"}
+    family = next((kw for key, kw in family_keywords.items()
+                   if key in model.lower()), "")
+    if not family:
+        return None
+    best_name, best_ratio = None, 999.0
+    for pkey, pval in PRICING.items():
+        if family not in pkey.lower():
+            continue
+        alt_out = pval.get("output", 0)
+        if alt_out <= 0 or alt_out >= price["output"]:
+            continue
+        ratio = price["output"] / alt_out
+        if 1.5 <= ratio <= 8 and ratio < best_ratio:
+            best_ratio = ratio
+            best_name = pkey.split("/")[-1] if "/" in pkey else pkey
+    return (best_name, best_ratio) if best_name else None
+
+
+# Per-project instructions / context docs tokstat looks for (presence only —
+# a stat, never the content). Their absence, when discovery is costly, is a
+# recommendation to add one.
+_INSTR_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules",
+                ".clinerules", ".windsurfrules", ".github/copilot-instructions.md")
+
+
+def _ctx_section(ex: dict, label: str) -> int:
+    """Estimated tokens attributed to one context section of an exchange."""
+    for lbl, tk in ex.get("context_sections") or []:
+        if lbl == label:
+            return tk
+    return 0
+
+
+def _has_instructions_file(proj: str):
+    """True/False if the project repo has an agent-instructions file, or None
+    when it can't be determined (path unknown or gone). Read-only: a stat on a
+    fixed list of filenames under the project path — no content is read, and
+    this is the only place tokstat looks outside the assistants' own stores."""
+    if not proj or proj == "unknown":
+        return None
+    try:
+        base = Path(proj)
+        if not base.exists():
+            return None
+        return any((base / f).exists() for f in _INSTR_FILES)
+    except OSError:
+        return None
+
+
+def _project_plan_block(proj: str, exs: list, total_cost: float):
+    """One project's line + targeted recommendations for the period.
+    Returns (header, [items]) — items empty means 'efficient, no action'.
+    Items are prioritized and capped so a wide project list stays readable."""
+    p_cost = sum(e.get("cost", 0) for e in exs)
+    p_calls = len(exs)
+    cr = sum(e["tokens"]["cache_read"] for e in exs)
+    cw = sum(e["tokens"]["cache_write"] for e in exs)
+    cache_ratio = cr / (cr + cw) if (cr + cw) > 0 else 0
+    mcost: dict = defaultdict(float)
+    for e in exs:
+        mcost[e.get("model") or "?"] += e.get("cost", 0)
+    top_model, top_c = (max(mcost.items(), key=lambda x: x[1])
+                        if mcost else ("?", 0.0))
+    top_share = top_c / p_cost * 100 if p_cost else 0
+
+    # Monthly projection from this project's most recent 30 days of data.
+    last_ts = max(e["ts"] for e in exs)
+    rc = last_ts - timedelta(days=30)
+    rexs = [e for e in exs if e["ts"] >= rc]
+    rdays = (max(1, min(30, (last_ts - min(e["ts"] for e in rexs)).days + 1))
+             if rexs else 1)
+    monthly = sum(e.get("cost", 0) for e in rexs) / rdays * 30
+    # Too few recent days make the /mo figure meaningless (e.g. 3 calls in one
+    # day → a wild extrapolation); show it only with enough sample.
+    monthly_part = f"~{fmt_cost(monthly)}/mo" if rdays >= 3 else "/mo n/a"
+    share = p_cost / total_cost * 100 if total_cost else 0
+    short = (proj or "unknown").rstrip("/").rsplit("/", 1)[-1] or (proj or "unknown")
+
+    # ── Signals (A: existing data · B: Read targets · C: repo stat) ──────
+    heavy = sum(1 for e in exs if sum(e.get("tools_used", {}).values()) > 30)
+    compactions = sum(len(e.get("compactions") or []) for e in exs)
+    big_out = max((_ctx_section(e, "tool output") for e in exs), default=0)
+    errors = sum(len(e.get("tool_errors") or []) for e in exs)
+    total_calls = sum(sum((e.get("tools_used") or {}).values()) for e in exs)
+    err_rate = errors / total_calls if total_calls else 0
+    reads: dict = defaultdict(int)
+    for e in exs:
+        for call in e.get("tool_calls") or []:
+            if call.get("name") == "Read" and call.get("target"):
+                reads[call["target"]] += 1
+    rep = sorted(((t, c) for t, c in reads.items() if c >= 4), key=lambda x: -x[1])
+    top_read_name = (rep[0][0].rstrip("/").rsplit("/", 1)[-1] if rep else "")
+    has_instr = _has_instructions_file(proj)
+    daily: dict = defaultdict(float)
+    for e in exs:
+        daily[e["ts"].strftime("%Y-%m-%d")] += e.get("cost", 0)
+    peak = max(daily.values()) if daily else 0
+    avg_daily = p_cost / len(daily) if daily else 0
+
+    header = (f"{BOLD}{short}{RESET}  {fmt_cost(p_cost)} "
+              f"{DIM}({share:.0f}%) · {monthly_part} · {p_calls} calls · "
+              f"top {top_model} {top_share:.0f}% · cache {cache_ratio*100:.0f}%{RESET}")
+
+    # ── Recommendations, (priority, text); lower number = shown first ────
+    scored = []
+    if top_share > 70 and p_cost > 3:
+        alt = _cheaper_alt(top_model)
+        tail = (f"{alt[0]} is {alt[1]:.0f}x cheaper for simple tasks" if alt
+                else "consider a cheaper model for simple tasks")
+        scored.append((1, f"{top_share:.0f}% of spend on {top_model} — {tail}"))
+    if compactions >= 3:
+        scored.append((2, f"{compactions} context compactions — split work into "
+                          f"shorter sessions / clear context earlier"))
+    if rep:
+        extra = f" (+{len(rep)-1} more re-read)" if len(rep) > 1 else ""
+        scored.append((3, f"{top_read_name} read {rep[0][1]}×{extra} — pin it in "
+                          f"context or add it to the instructions file"))
+    if has_instr is False and (rep or cw > 1_000_000 or big_out >= 100_000):
+        hint = f" (start with {top_read_name})" if rep else ""
+        scored.append((4, f"no AGENTS.md/CLAUDE.md in this repo — add a context / "
+                          f"retro doc to cut re-discovery{hint}"))
+    elif has_instr is True and len(rep) >= 3:
+        scored.append((4, f"heavy re-reading despite an instructions file — pin "
+                          f"the top files or expand the doc"))
+    if big_out >= 50_000:
+        scored.append((5, f"a single turn added ~{fmt_tokens(big_out)} of tool "
+                          f"output — narrow commands / paginate large outputs"))
+    if errors >= 5 and err_rate > 0.1:
+        scored.append((6, f"{errors} tool errors ({err_rate*100:.0f}% of calls) — "
+                          f"tighten prompts / add guardrails"))
+    if cache_ratio < 0.6 and (cr + cw) > 100_000:
+        scored.append((7, f"cache hit {cache_ratio*100:.0f}% — prefer longer "
+                          f"sessions in this repo (cache builds over turns)"))
+    if cw > 2_000_000:
+        scored.append((8, f"{fmt_tokens(cw)} cache written — exclude generated/"
+                          f"binary files from context, compress mid-session"))
+    if heavy > 1:
+        scored.append((9, f"{heavy} prompts with 30+ tool calls — cap agent turns "
+                          f"/ break tasks into checkpoints"))
+    if peak > avg_daily * 5 and avg_daily > 0.5:
+        scored.append((10, f"spiky spend: peak day {fmt_cost(peak)} vs "
+                           f"{fmt_cost(avg_daily)}/day avg — avoid parallel agents "
+                           f"on the same repo"))
+
+    scored.sort(key=lambda x: x[0])
+    items = [t for _, t in scored[:5]]
+    return header, items
+
+
 def show_plan(collect_fn, period_name: str | None = None, tool_filter: str | None = None,
               project_filter: str | None = None, session_filter: str | None = None):
     """Recommend plan and optimization strategies based on usage patterns."""
@@ -2207,6 +2364,36 @@ def show_plan(collect_fn, period_name: str | None = None, tool_filter: str | Non
             if item:
                 print(f"      - {item}")
         print()
+
+    # ─── Per-project recommendations over the period ───────────────────
+    # Skip when a single project is already the whole scope (--project), where
+    # the global section above is that project.
+    if not project_filter:
+        by_proj: dict = defaultdict(list)
+        for e in period_exs:
+            by_proj[e.get("project") or "unknown"].append(e)
+        floor = max(0.25, a["total_cost"] * 0.01)
+        projs = sorted(
+            ((p, exs) for p, exs in by_proj.items()
+             if sum(x.get("cost", 0) for x in exs) >= floor),
+            key=lambda pe: -sum(x.get("cost", 0) for x in pe[1]))
+        if len(by_proj) > 1 and projs:
+            print(f"  {'━' * 60}")
+            print(f"  {BOLD}Per-project recommendations{RESET} {DIM}— {pname}{RESET}")
+            print(f"  {'━' * 60}\n")
+            for proj, exs in projs[:12]:
+                header, items = _project_plan_block(proj, exs, a["total_cost"])
+                print(f"  {header}")
+                if items:
+                    for it in items:
+                        print(f"      - {it}")
+                else:
+                    print(f"      {DIM}efficient — no action{RESET}")
+                print()
+            shown = sum(sum(x.get("cost", 0) for x in exs) for _, exs in projs[:12])
+            rest = a["total_cost"] - shown
+            if len(projs) > 12 or rest > floor:
+                print(f"    {DIM}(smaller projects omitted){RESET}\n")
 
     print()
 
