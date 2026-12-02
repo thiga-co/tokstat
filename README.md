@@ -34,7 +34,7 @@ tokstat --prompts                    # per-exchange detail (tokens, tools, cost)
 tokstat --total --tool codex         # compact totals for one tool
 tokstat --impact                     # energy & CO₂ estimate
 tokstat --context                    # context usage turn by turn (tokens, context, prompt + breakdown)
-tokstat --watch                      # live dashboard: active sessions, burn rate, events
+tokstat --watch                      # live dashboard: sessions, burn rate, speed/provider, events
 ```
 
 Scope any view with `--tool`, `--project`, `--session` and `--period` — e.g.
