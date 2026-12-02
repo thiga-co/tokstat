@@ -52,12 +52,17 @@ src/tokstat/
                     panel giving per-harness speed + extrapolated $/h, events,
                     and a CONTEXT panel for the focused session) built from the
                     SAME records/exchanges the static overview reads. Generation
-                    speed is a token-weighted mean (output tokens ÷ the time the
-                    assistant spent producing them, from each exchange's
-                    first_assistant_ts→last_ts, same guards as the --total speed
-                    table) computed in _aggregate off exchanges already in hand —
-                    no extra scan; a provider/model with no qualifying in-window
-                    turn shows "-". Pure render
+                    speed is a token-weighted mean (output tokens ÷ generation
+                    seconds) over the burn window, computed in _aggregate from the
+                    per-turn speed samples scan_speed_* produces — the SAME source
+                    --total's speed table uses. (An exchange-derived span can't
+                    bound generation per harness: Codex logs its assistant text
+                    only at the END of a turn, so first_assistant_ts→last_ts
+                    collapses to ~0.) The live scan cache gathers these samples
+                    per tool alongside records/exchanges, re-parsing only on a
+                    store change; _scan_live/build_frame thread them through as
+                    speed_records. A provider/model with no in-window sample shows
+                    "-". Pure render
                     (box drawing, gauges, sparklines) + light aggregation;
                     unified_cli.watch() scans once per tick and hands it
                     (records, exchanges, context). Columns are assembled by

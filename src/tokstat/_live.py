@@ -221,9 +221,13 @@ def _state(age_s: float):
     return "·", "quiet", DIM
 
 
-def _aggregate(records, exchanges, now):
+def _aggregate(records, exchanges, now, speed_records=None):
     """Collapse records+exchanges into the per-session / per-model / per-project
-    structures the panels need. Everything is scoped to `now`'s windows."""
+    structures the panels need. Everything is scoped to `now`'s windows.
+    `speed_records` (the same per-turn tok/s samples --total uses) drive the
+    generation-speed figures — they bound generation correctly per harness,
+    which exchange timestamps alone can't (Codex logs its assistant text only at
+    the end of a turn, so an exchange-derived span collapses to ~0)."""
     live_cut  = now - timedelta(seconds=LIVE_WINDOW_S)
     burn_cut  = now - timedelta(seconds=BURN_WINDOW_S)
     spark_cut = now - timedelta(seconds=SPARK_WINDOW_S)
@@ -236,10 +240,6 @@ def _aggregate(records, exchanges, now):
     burn_by_tool = {}
     burn_total = 0.0
     spark_buckets = [0.0] * 60
-    # Generation speed (tok/s) accumulated as (output_tokens, seconds) so the
-    # panels can show a token-weighted mean — the honest instantaneous rate.
-    speed_acc = {}    # tool  -> [out, dur]
-    speed_macc = {}   # model -> [out, dur]
 
     for r in records:
         ts = r.get("ts")
@@ -282,22 +282,6 @@ def _aggregate(records, exchanges, now):
         ts = ex.get("ts")
         if ts is None or ts < live_cut:
             continue
-        # Instantaneous generation speed for this turn: output tokens over the
-        # time the assistant spent producing them (first assistant message →
-        # last). Same measure as the --total speed table, read off exchanges we
-        # already hold — no extra scan. Guard the obvious junk (too short/long).
-        fa = ex.get("first_assistant_ts")
-        lt = ex.get("last_ts") or ts
-        out = (ex.get("tokens") or {}).get("output", 0) or 0
-        if fa is not None and lt is not None and out >= 10:
-            dur = (lt - fa).total_seconds()
-            if 0.5 <= dur <= 300:
-                a = speed_acc.setdefault(ex.get("tool") or "?", [0, 0.0])
-                a[0] += out
-                a[1] += dur
-                m = speed_macc.setdefault(ex.get("model") or "?", [0, 0.0])
-                m[0] += out
-                m[1] += dur
         sid = ex.get("session_id") or "?"
         d = sess.get(sid)
         if d is None:
@@ -317,6 +301,25 @@ def _aggregate(records, exchanges, now):
             d["last_ts"] = ts
         if ts < d["first_ts"]:
             d["first_ts"] = ts
+
+    # Token-weighted generation speed (tok/s) over the burn window, per harness
+    # and per model, from the per-turn speed samples --total already computes.
+    speed_acc = {}    # tool  -> [out_tokens, seconds]
+    speed_macc = {}   # model -> [out_tokens, seconds]
+    for sr in (speed_records or []):
+        ts = sr.get("ts")
+        if ts is None or ts < burn_cut:
+            continue
+        dur = sr.get("duration") or 0.0
+        out = sr.get("tokens") or 0
+        if dur <= 0 or out <= 0:
+            continue
+        a = speed_acc.setdefault(sr.get("tool") or "?", [0, 0.0])
+        a[0] += out
+        a[1] += dur
+        m = speed_macc.setdefault(sr.get("model") or "?", [0, 0.0])
+        m[0] += out
+        m[1] += dur
 
     return {
         "sessions": sorted(sess.values(), key=lambda s: s["last_ts"], reverse=True),
@@ -821,15 +824,18 @@ def _fmt_scan(s) -> str:
 
 def build_frame(records, exchanges, *, now=None, width=120, height=40,
                 interval=5.0, scope_note="", context=None,
-                scanned_at=None, scanning=False, scan_s=None) -> str:
+                scanned_at=None, scanning=False, scan_s=None,
+                speed_records=None) -> str:
     """Build one full dashboard frame as a multi-line string of bordered panels.
 
     `context` (optional) is the {session_id: info} map from cli.collect_context,
-    used to render the CONTEXT panel for the most-active session that has it."""
+    used to render the CONTEXT panel for the most-active session that has it.
+    `speed_records` (optional) are the per-turn tok/s samples feeding the speed
+    figures in the BREAKDOWN and PROVIDERS panels."""
     if now is None:
         now = datetime.now(timezone.utc)
     context = context or {}
-    agg = _aggregate(records, exchanges, now)
+    agg = _aggregate(records, exchanges, now, speed_records)
     sessions = agg["sessions"]
     # Context entries for every live session that exposes its window, in the
     # same (most-active-first) order as the sessions table.
