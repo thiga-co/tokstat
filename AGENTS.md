@@ -47,9 +47,17 @@ src/tokstat/
   _ecologits.py     Energy/carbon model (for --impact).
   _live.py          The `tokstat --watch` live dashboard: a read-only,
                     auto-refreshing view of bordered panels (active sessions with
-                    a per-row context-fill gauge, burn rate, breakdown, events,
+                    a per-row context-fill gauge, burn rate, breakdown — whose
+                    MODEL rows also carry generation speed (tok/s) — a PROVIDERS
+                    panel giving per-harness speed + extrapolated $/h, events,
                     and a CONTEXT panel for the focused session) built from the
-                    SAME records/exchanges the static overview reads. Pure render
+                    SAME records/exchanges the static overview reads. Generation
+                    speed is a token-weighted mean (output tokens ÷ the time the
+                    assistant spent producing them, from each exchange's
+                    first_assistant_ts→last_ts, same guards as the --total speed
+                    table) computed in _aggregate off exchanges already in hand —
+                    no extra scan; a provider/model with no qualifying in-window
+                    turn shows "-". Pure render
                     (box drawing, gauges, sparklines) + light aggregation;
                     unified_cli.watch() scans once per tick and hands it
                     (records, exchanges, context). Columns are assembled by

@@ -233,8 +233,13 @@ def _aggregate(records, exchanges, now):
     sess = {}
     today_cost = 0.0
     burn_by_model = {}
+    burn_by_tool = {}
     burn_total = 0.0
     spark_buckets = [0.0] * 60
+    # Generation speed (tok/s) accumulated as (output_tokens, seconds) so the
+    # panels can show a token-weighted mean — the honest instantaneous rate.
+    speed_acc = {}    # tool  -> [out, dur]
+    speed_macc = {}   # model -> [out, dur]
 
     for r in records:
         ts = r.get("ts")
@@ -251,6 +256,8 @@ def _aggregate(records, exchanges, now):
             burn_total += cost
             burn_by_model[r.get("model") or "?"] = \
                 burn_by_model.get(r.get("model") or "?", 0.0) + cost
+            burn_by_tool[r.get("tool") or "?"] = \
+                burn_by_tool.get(r.get("tool") or "?", 0.0) + cost
         if ts < live_cut:
             continue
         sid = r.get("session_id") or "?"
@@ -275,6 +282,22 @@ def _aggregate(records, exchanges, now):
         ts = ex.get("ts")
         if ts is None or ts < live_cut:
             continue
+        # Instantaneous generation speed for this turn: output tokens over the
+        # time the assistant spent producing them (first assistant message →
+        # last). Same measure as the --total speed table, read off exchanges we
+        # already hold — no extra scan. Guard the obvious junk (too short/long).
+        fa = ex.get("first_assistant_ts")
+        lt = ex.get("last_ts") or ts
+        out = (ex.get("tokens") or {}).get("output", 0) or 0
+        if fa is not None and lt is not None and out >= 10:
+            dur = (lt - fa).total_seconds()
+            if 0.5 <= dur <= 300:
+                a = speed_acc.setdefault(ex.get("tool") or "?", [0, 0.0])
+                a[0] += out
+                a[1] += dur
+                m = speed_macc.setdefault(ex.get("model") or "?", [0, 0.0])
+                m[0] += out
+                m[1] += dur
         sid = ex.get("session_id") or "?"
         d = sess.get(sid)
         if d is None:
@@ -300,6 +323,9 @@ def _aggregate(records, exchanges, now):
         "today_cost": today_cost,
         "burn_rate": burn_total * (3600.0 / BURN_WINDOW_S),
         "burn_by_model": burn_by_model,
+        "burn_by_tool": burn_by_tool,
+        "speed_by_tool": {k: v[0] / v[1] for k, v in speed_acc.items() if v[1] > 0},
+        "speed_by_model": {k: v[0] / v[1] for k, v in speed_macc.items() if v[1] > 0},
         "spark": spark_buckets,
     }
 
@@ -391,25 +417,70 @@ def _burn_panel(agg, W):
     return ("BURN", "$ per hour · last 60 min", body)
 
 
-def _breakdown_panel(sessions, W):
+def _fmt_tps(tps) -> str:
+    """'1.2K/s' token-generation speed, or '' when unknown."""
+    if not tps:
+        return ""
+    return f"{fmt_tokens(int(round(tps)))}/s"
+
+
+def _breakdown_panel(sessions, W, speed_by_model=None):
+    speed_by_model = speed_by_model or {}
     proj, model = {}, {}
     for s in sessions:
         proj[_project_name(s["project"])] = proj.get(_project_name(s["project"]), 0.0) + s["cost"]
         model[s["model"] or "?"] = model.get(s["model"] or "?", 0.0) + s["cost"]
-    bw = min(12, max(6, W - 26))
-    name_w = min(18, max(8, W - bw - 12))
+    # A tok/s column rides next to the model cost when the panel is wide enough.
+    sp_w = 10 if (speed_by_model and W >= 50) else 0
+    bw = min(12, max(6, W - 26 - sp_w))
+    name_w = min(18, max(8, W - bw - 12 - sp_w))
     body = [f"{DIM}PROJECT{RESET}"]
     ptotal = sum(proj.values()) or 1.0
     for name, cost in sorted(proj.items(), key=lambda x: -x[1])[:3]:
-        body.append(f"{_fit(name, name_w)} {_gauge(cost / ptotal, bw, GREEN)} "
-                    f"{_fit(fmt_cost(cost), 9, 'right')}")
-    body.append(f"{DIM}MODEL{RESET}")
+        line = (f"{_fit(name, name_w)} {_gauge(cost / ptotal, bw, GREEN)} "
+                f"{_fit(fmt_cost(cost), 9, 'right')}")
+        if sp_w:                       # projects have no single speed → blank
+            line += f" {_fit('', sp_w - 1, 'right')}"
+        body.append(line)
+    body.append(f"{DIM}MODEL{RESET}  {DIM}cost · tok/s{RESET}" if sp_w
+                else f"{DIM}MODEL{RESET}")
     mtotal = sum(model.values()) or 1.0
     for name, cost in sorted(model.items(), key=lambda x: -x[1])[:3]:
         c = _model_color(name)
-        body.append(f"{c}{_fit(name, name_w)}{RESET} {_gauge(cost / mtotal, bw, c)} "
-                    f"{_fit(fmt_cost(cost), 9, 'right')}")
+        line = (f"{c}{_fit(name, name_w)}{RESET} {_gauge(cost / mtotal, bw, c)} "
+                f"{_fit(fmt_cost(cost), 9, 'right')}")
+        if sp_w:
+            sp = _fmt_tps(speed_by_model.get(name))
+            cell = (f"{CYAN}{_fit(sp, sp_w - 1, 'right')}{RESET}" if sp
+                    else f"{DIM}{_fit('-', sp_w - 1, 'right')}{RESET}")
+            line += f" {cell}"
+        body.append(line)
     return ("BREAKDOWN", "live · last 30 min", body)
+
+
+def _provider_panel(agg, W):
+    """Speed + burn per provider (harness) at instant t: one row each for the
+    live harnesses, showing token-generation speed and extrapolated $/h."""
+    burn = agg.get("burn_by_tool", {})
+    spd = agg.get("speed_by_tool", {})
+    names = set(burn) | set(spd)
+    if not names:
+        return ("PROVIDERS", "speed & burn · now",
+                [f"{DIM}No provider activity in the last 30 min.{RESET}"])
+    ordered = sorted(names, key=lambda n: (-(burn.get(n, 0.0)), -(spd.get(n) or 0.0)))
+    name_w = min(16, max(8, W - 26))
+    body = [f"{DIM}{_fit('PROVIDER', name_w)}  {_fit('SPEED', 11, 'right')}  "
+            f"{_fit('$/H', 9, 'right')}{RESET}"]
+    for n in ordered[:6]:
+        c = TOOL_COLORS.get(n, "")
+        sp = _fmt_tps(spd.get(n))
+        sp_cell = (f"{CYAN}{_fit(sp, 11, 'right')}{RESET}" if sp
+                   else f"{DIM}{_fit('-', 11, 'right')}{RESET}")
+        r = burn.get(n, 0.0) * (3600.0 / BURN_WINDOW_S)
+        rate_cell = (f"{YELLOW}{_fit(f'${r:,.2f}', 9, 'right')}{RESET}" if r
+                     else f"{DIM}{_fit('-', 9, 'right')}{RESET}")
+        body.append(f"{c}{_fit(n, name_w)}{RESET}  {sp_cell}  {rate_cell}")
+    return ("PROVIDERS", "speed & burn · now", body)
 
 
 def _ctx_color(pct: float) -> str:
@@ -796,21 +867,30 @@ def build_frame(records, exchanges, *, now=None, width=120, height=40,
                   for info in ctx_entries[:MAX_CTX_BOXES]]
     ctx_height = sum(len(b) + 2 for _, _, b in ctx_panels)
 
+    # The per-provider speed/burn panel sits below burn+breakdown; reserve its
+    # exact height too so the sessions table doesn't crowd it.
+    spd_by_model = agg.get("speed_by_model")
+    pt, pn, pb = _provider_panel(agg, width - 4)
+    prov_height = len(pb) + 2
+
     # Reserve vertical room for the lower panels so sessions don't crowd them.
-    reserve = 11 + ctx_height
+    reserve = 11 + ctx_height + prov_height
     sess_rows = max(2, min(len(sessions), height - reserve))
     st, sn, sb = _sessions_panel(sessions, now, width - 4, sess_rows, context)
     out += _box(st, sn, sb, width)
 
     if width >= 92:
         out += _row(_burn_panel(agg, (width - 1) // 2 - 4),
-                    _breakdown_panel(sessions, width - (width - 1) // 2 - 4),
+                    _breakdown_panel(sessions, width - (width - 1) // 2 - 4,
+                                     spd_by_model),
                     width)
     else:
         bt, bn, bb = _burn_panel(agg, width - 4)
         out += _box(bt, bn, bb, width, accent=YELLOW)
-        dt, dn, db = _breakdown_panel(sessions, width - 4)
+        dt, dn, db = _breakdown_panel(sessions, width - 4, spd_by_model)
         out += _box(dt, dn, db, width, accent=GREEN)
+
+    out += _box(pt, pn, pb, width, accent=BLUE)
 
     for (ct, cn, cb), info in zip(ctx_panels, ctx_entries):
         pct = (info.get("total", 0) / info["window"]) if info.get("window") else 0
