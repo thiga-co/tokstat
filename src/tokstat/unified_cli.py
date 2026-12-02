@@ -406,12 +406,13 @@ class _LiveScanCache:
     it needs no locking."""
 
     def __init__(self):
-        self._tool = {}   # tool_name -> (fingerprint, records, exchanges)
+        self._tool = {}   # tool_name -> (fingerprint, records, exchanges, speed)
 
     def scan(self, tool_filter, cutoff, exclude):
         records: list[dict] = []
         exchanges: list[dict] = []
-        for tool_name, scan_fn, _speed, collect_fn, _path, _presence in _TOOLS:
+        speed: list[dict] = []
+        for tool_name, scan_fn, speed_fn, collect_fn, _path, _presence in _TOOLS:
             if tool_filter and tool_name != tool_filter:
                 continue
             if exclude and tool_name in exclude:
@@ -420,7 +421,7 @@ class _LiveScanCache:
             fp = _store_fingerprint(roots) if roots else None
             cached = self._tool.get(tool_name)
             if cached is not None and fp is not None and cached[0] == fp:
-                recs, exs = cached[1], cached[2]
+                recs, exs, spd = cached[1], cached[2], cached[3]
             else:
                 try:
                     if _supports_cutoff(scan_fn):
@@ -433,10 +434,22 @@ class _LiveScanCache:
                     exs, _ = collect_fn(cutoff, tool_filter, None)
                 except Exception:
                     exs = []
-                self._tool[tool_name] = (fp, recs, exs)
+                # Per-turn tok/s samples (same source as --total's speed table):
+                # exchange timestamps alone can't bound generation per harness.
+                spd = []
+                if speed_fn is not None:
+                    try:
+                        if _supports_cutoff(speed_fn):
+                            spd = speed_fn(cutoff=cutoff, cutoff_end=None)
+                        else:
+                            spd = speed_fn()
+                    except Exception:
+                        spd = []
+                self._tool[tool_name] = (fp, recs, exs, spd)
             records.extend(recs)
             exchanges.extend(exs)
-        return records, exchanges
+            speed.extend(spd)
+        return records, exchanges, speed
 
 
 def _scan_live(cache, tool_filter, now, project_filter, session_filter):
@@ -444,7 +457,7 @@ def _scan_live(cache, tool_filter, now, project_filter, session_filter):
     all tools, scoped to the live window and any --tool/--project/--session
     filter."""
     cutoff = _live_window_cutoff(now)
-    records, exchanges = cache.scan(tool_filter, cutoff, _LIVE_EXCLUDE)
+    records, exchanges, speed = cache.scan(tool_filter, cutoff, _LIVE_EXCLUDE)
     records = [r for r in records if r.get("ts") is not None and r["ts"] >= cutoff]
     exchanges = [e for e in exchanges if e.get("ts") is not None and e["ts"] >= cutoff]
     if project_filter:
@@ -453,7 +466,14 @@ def _scan_live(cache, tool_filter, now, project_filter, session_filter):
     if session_filter:
         records = [r for r in records if session_matches(r.get("session_id"), session_filter)]
         exchanges = [e for e in exchanges if session_matches(e.get("session_id"), session_filter)]
-    return records, exchanges
+    # Speed samples carry no project, so scope them to the sessions that survived
+    # the record/exchange filters (handles --project and --session uniformly).
+    speed = [s for s in speed if s.get("ts") is not None and s["ts"] >= cutoff]
+    if project_filter or session_filter:
+        live_sids = ({r.get("session_id") for r in records}
+                     | {e.get("session_id") for e in exchanges})
+        speed = [s for s in speed if s.get("session_id") in live_sids]
+    return records, exchanges, speed
 
 
 def watch(period_name: str | None, tool_filter: str | None, interval: float,
@@ -492,11 +512,11 @@ def watch(period_name: str | None, tool_filter: str | None, interval: float,
 
     def scan_once():
         """One data gather through the incremental cache. Returns
-        (now, records, exchanges, context, scan_seconds)."""
+        (now, records, exchanges, context, scan_seconds, speed_records)."""
         t0 = time.monotonic()
         now = datetime.now(timezone.utc)
-        records, exchanges = _scan_live(cache, tool_filter, now,
-                                        project_filter, session_filter)
+        records, exchanges, speed = _scan_live(cache, tool_filter, now,
+                                               project_filter, session_filter)
         ctx_cutoff = now - timedelta(seconds=LIVE_WINDOW_S)
         context = {}
         for collector in (collect_context_claude, collect_context_codex):
@@ -504,7 +524,7 @@ def watch(period_name: str | None, tool_filter: str | None, interval: float,
                 context.update(collector(cutoff=ctx_cutoff, session_filter=session_filter))
             except Exception:
                 pass
-        return now, records, exchanges, context, time.monotonic() - t0
+        return now, records, exchanges, context, time.monotonic() - t0, speed
 
     def render(snap, scanning):
         size = shutil.get_terminal_size((120, 40))
@@ -515,13 +535,13 @@ def watch(period_name: str | None, tool_filter: str | None, interval: float,
                            width=max(60, size.columns - 1), height=max(20, size.lines),
                            interval=interval, scope_note=scope_note,
                            context=snap[3], scanned_at=snap[0], scanning=scanning,
-                           scan_s=snap[4])
+                           scan_s=snap[4], speed_records=snap[5])
 
     # Scanning all tools can take several seconds; doing it inline would leave a
     # blank screen while it runs. Instead a background thread refreshes the data
     # while the main loop paints every second — the clock stays live and a
     # "scanning…" marker shows when a refresh is in flight.
-    empty = (None, [], [], {}, 0.0)
+    empty = (None, [], [], {}, 0.0, [])
     if once:
         print(render(scan_once(), False))
         return
